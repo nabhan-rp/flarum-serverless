@@ -1,6 +1,6 @@
 // Ambient Worker bindings declaration — regenerate with `npm run types` (`wrangler types`).
 interface Env {
-  STATIC_ASSETS: Fetcher;
+  ASSETS: Fetcher;
   DB: D1Database;
   R2: R2Bucket;
   KV: KVNamespace;

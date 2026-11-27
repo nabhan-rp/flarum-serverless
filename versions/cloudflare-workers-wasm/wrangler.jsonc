@@ -3,23 +3,16 @@
   "name": "flarum-serverless-wasm",
   "main": "src/index.ts",
   "compatibility_date": "2026-11-27",
-  // Required for PHP 8.5 WebAssembly (JSPI + native Wasm exceptions + Node compat)
-  "compatibility_flags": ["nodejs_compat", "wasm_exceptions"],
+  // Modern workerd enables WebAssembly JSPI & native Wasm exceptions by default
+  "compatibility_flags": ["nodejs_compat"],
 
-  // Precompiled Flarum JS, CSS, and FontAwesome assets served directly from Cloudflare Edge
+  // Precompiled Flarum JS, CSS, FontAwesome AND private `app.zip` (lazy-mounted via ZipFS)
+  // `run_worker_first` ensures `*.zip` and `/_cf_internal/*` ALWAYS hit the Worker's 403 guard!
   "assets": {
     "directory": "./dist-assets",
-    "binding": "STATIC_ASSETS"
+    "binding": "ASSETS",
+    "run_worker_first": ["/*.zip", "/_cf_internal/*"]
   },
-
-  // Bundle the stripped Flarum ZipFS archive as binary data inside the Worker (< 64 MiB limit)
-  "rules": [
-    {
-      "type": "Data",
-      "globs": ["**/*.zip"],
-      "fallthrough": true
-    }
-  ],
 
   // Auto-provisioned by Cloudflare on One-Click Deploy (no manual IDs required!)
   "d1_databases": [

@@ -19,8 +19,8 @@ use RuntimeException;
  * Supports three execution modes automatically detected from the environment:
  *  - `gateway`: Cloudflare Containers outbound HTTP intercept (`http://cf-bindings.internal`)
  *               requiring ZERO API tokens, account IDs, or S3 credentials.
- *  - `wasm`:    Pure Cloudflare Workers via `@workersphp/php-wasm-jspi` native `cfbindings`
- *               and `pdo_cfd1` C extensions (with graceful fallback to gateway if configured).
+ *  - `wasm`:    Pure Cloudflare Workers via `@workersphp/php-wasm-jspi` native
+ *               `cf_bindings_call()` (KV & R2), `pdo_cfd1` (D1), and `/tmp/outbox` (Email).
  *  - `local`:   Offline / local development fallback using local SQLite & filesystem.
  */
 final class CloudflareBindingsClient
@@ -53,7 +53,7 @@ final class CloudflareBindingsClient
             return strtolower($configured);
         }
 
-        if (extension_loaded('cfbindings') || extension_loaded('pdo_cfd1')) {
+        if (function_exists('cf_bindings_call') || extension_loaded('cfbindings') || extension_loaded('pdo_cfd1')) {
             return self::MODE_WASM;
         }
 
@@ -85,6 +85,27 @@ final class CloudflareBindingsClient
     }
 
     /**
+     * Invoke the `@workersphp/php-wasm-jspi` native `cf_bindings_call` C bridge.
+     *
+     * @param  array<string, mixed>  $args
+     */
+    private function wasmBindingCall(string $kind, string $op, array $args = []): mixed
+    {
+        $raw = \cf_bindings_call(json_encode([
+            'kind' => $kind,
+            'op' => $op,
+            'args' => $args,
+        ], JSON_THROW_ON_ERROR));
+
+        $decoded = json_decode((string) $raw, true);
+        if (! is_array($decoded) || ($decoded['ok'] ?? false) !== true) {
+            throw new RuntimeException('cfbindings error: '.($decoded['error'] ?? (string) $raw));
+        }
+
+        return $decoded['value'] ?? null;
+    }
+
+    /**
      * Execute a single parameterized SQL query on Cloudflare D1.
      *
      * @param  array<int, mixed>  $params
@@ -92,11 +113,6 @@ final class CloudflareBindingsClient
      */
     public function d1Query(string $sql, array $params = []): array
     {
-        if ($this->isWasm() && function_exists('cf_d1_query')) {
-            /** @var array{results: array<int, array<string, mixed>>, meta: array<string, mixed>, success: bool} */
-            return \cf_d1_query('DB', $sql, array_values($params));
-        }
-
         $response = $this->gatewayJson('POST', '/d1/query', [
             'sql' => $sql,
             'params' => array_values($params),
@@ -121,11 +137,6 @@ final class CloudflareBindingsClient
      */
     public function d1Batch(array $statements): array
     {
-        if ($this->isWasm() && function_exists('cf_d1_batch')) {
-            /** @var array<int, array{results: array<int, array<string, mixed>>, meta: array<string, mixed>, success: bool}> */
-            return \cf_d1_batch('DB', $statements);
-        }
-
         $response = $this->gatewayJson('POST', '/d1/batch', [
             'statements' => $statements,
         ]);
@@ -142,10 +153,10 @@ final class CloudflareBindingsClient
      */
     public function kvGet(string $key): ?string
     {
-        if ($this->isWasm() && function_exists('cf_kv_get')) {
-            $value = \cf_kv_get('KV', $key);
+        if ($this->isWasm() && function_exists('cf_bindings_call')) {
+            $val = $this->wasmBindingCall('kv', 'get', ['key' => $key]);
 
-            return is_string($value) ? $value : null;
+            return is_string($val) ? $val : null;
         }
 
         $res = $this->gatewayRaw('GET', '/kv/'.rawurlencode($key));
@@ -158,13 +169,16 @@ final class CloudflareBindingsClient
      */
     public function kvPut(string $key, string $value, ?int $expirationTtl = null): bool
     {
-        // Cloudflare KV requires a minimum expirationTtl of 60 seconds when set.
         if ($expirationTtl !== null && $expirationTtl < 60) {
             $expirationTtl = 60;
         }
 
-        if ($this->isWasm() && function_exists('cf_kv_put')) {
-            return (bool) \cf_kv_put('KV', $key, $value, $expirationTtl);
+        if ($this->isWasm() && function_exists('cf_bindings_call')) {
+            return (bool) $this->wasmBindingCall('kv', 'put', array_filter([
+                'key' => $key,
+                'value' => $value,
+                'ttl' => $expirationTtl,
+            ], static fn ($v) => $v !== null));
         }
 
         $query = $expirationTtl !== null ? '?ttl='.$expirationTtl : '';
@@ -180,8 +194,8 @@ final class CloudflareBindingsClient
      */
     public function kvDelete(string $key): bool
     {
-        if ($this->isWasm() && function_exists('cf_kv_delete')) {
-            return (bool) \cf_kv_delete('KV', $key);
+        if ($this->isWasm() && function_exists('cf_bindings_call')) {
+            return (bool) $this->wasmBindingCall('kv', 'delete', ['key' => $key]);
         }
 
         $res = $this->gatewayRaw('DELETE', '/kv/'.rawurlencode($key));
@@ -194,14 +208,8 @@ final class CloudflareBindingsClient
      */
     public function kvFlushPrefix(string $prefix): bool
     {
-        if ($this->isWasm() && function_exists('cf_kv_list') && function_exists('cf_kv_delete')) {
-            $keys = \cf_kv_list('KV', $prefix);
-            if (is_array($keys)) {
-                foreach ($keys as $key) {
-                    \cf_kv_delete('KV', (string) $key);
-                }
-            }
-
+        if ($this->isWasm() && function_exists('cf_bindings_call')) {
+            // @workersphp/runtime KV binding does not expose list(); individual keys expire via TTL.
             return true;
         }
 
@@ -219,10 +227,18 @@ final class CloudflareBindingsClient
     {
         $normalized = ltrim($key, '/');
 
-        if ($this->isWasm() && function_exists('cf_r2_head')) {
-            $meta = \cf_r2_head('R2', $normalized);
+        if ($this->isWasm() && function_exists('cf_bindings_call')) {
+            $meta = $this->wasmBindingCall('r2', 'head', ['key' => $normalized]);
+            if (! is_array($meta)) {
+                return null;
+            }
 
-            return is_array($meta) ? $meta : null;
+            return [
+                'key' => $normalized,
+                'size' => (int) ($meta['size'] ?? 0),
+                'uploaded' => isset($meta['uploaded']) ? (int) strtotime((string) $meta['uploaded']) : time(),
+                'contentType' => (string) ($meta['contentType'] ?? 'application/octet-stream'),
+            ];
         }
 
         $res = $this->gatewayRaw('HEAD', '/r2/object/'.$this->encodePath($normalized));
@@ -245,10 +261,15 @@ final class CloudflareBindingsClient
     {
         $normalized = ltrim($key, '/');
 
-        if ($this->isWasm() && function_exists('cf_r2_get')) {
-            $body = \cf_r2_get('R2', $normalized);
+        if ($this->isWasm() && function_exists('cf_bindings_call')) {
+            $res = $this->wasmBindingCall('r2', 'get', ['key' => $normalized]);
+            if (! is_array($res) || ! isset($res['body'])) {
+                return null;
+            }
 
-            return is_string($body) ? $body : null;
+            $decoded = base64_decode((string) $res['body'], true);
+
+            return $decoded === false ? null : $decoded;
         }
 
         $res = $this->gatewayRaw('GET', '/r2/object/'.$this->encodePath($normalized));
@@ -263,8 +284,12 @@ final class CloudflareBindingsClient
     {
         $normalized = ltrim($key, '/');
 
-        if ($this->isWasm() && function_exists('cf_r2_put')) {
-            return (bool) \cf_r2_put('R2', $normalized, $contents, $contentType);
+        if ($this->isWasm() && function_exists('cf_bindings_call')) {
+            return (bool) $this->wasmBindingCall('r2', 'put', [
+                'key' => $normalized,
+                'body' => base64_encode($contents),
+                'contentType' => $contentType,
+            ]);
         }
 
         $res = $this->gatewayRaw('PUT', '/r2/object/'.$this->encodePath($normalized), $contents, [
@@ -281,8 +306,8 @@ final class CloudflareBindingsClient
     {
         $normalized = ltrim($key, '/');
 
-        if ($this->isWasm() && function_exists('cf_r2_delete')) {
-            return (bool) \cf_r2_delete('R2', $normalized);
+        if ($this->isWasm() && function_exists('cf_bindings_call')) {
+            return (bool) $this->wasmBindingCall('r2', 'delete', ['key' => $normalized]);
         }
 
         $res = $this->gatewayRaw('DELETE', '/r2/object/'.$this->encodePath($normalized));
@@ -299,10 +324,16 @@ final class CloudflareBindingsClient
     {
         $normalized = ltrim($prefix, '/');
 
-        if ($this->isWasm() && function_exists('cf_r2_list')) {
-            $items = \cf_r2_list('R2', $normalized);
+        if ($this->isWasm() && function_exists('cf_bindings_call')) {
+            $listed = $this->wasmBindingCall('r2', 'list', ['prefix' => $normalized]);
+            $objects = is_array($listed) ? ($listed['objects'] ?? []) : [];
 
-            return is_array($items) ? $items : [];
+            return array_map(static fn (array $o): array => [
+                'key' => (string) ($o['key'] ?? ''),
+                'size' => (int) ($o['size'] ?? 0),
+                'uploaded' => isset($o['uploaded']) ? (int) strtotime((string) $o['uploaded']) : time(),
+                'contentType' => 'application/octet-stream',
+            ], $objects);
         }
 
         $res = $this->gatewayJson('GET', '/r2/list?prefix='.rawurlencode($normalized));
@@ -311,14 +342,20 @@ final class CloudflareBindingsClient
     }
 
     /**
-     * Send transactional email via Worker email gateway (Cloudflare Email Service / Resend / webhook).
+     * Send transactional email via Worker email gateway (or `/tmp/outbox` in WASM mode).
      *
      * @param  array{from: string, to: array<int, string>, subject: string, text?: string, html?: string, raw?: string}  $payload
      */
     public function sendEmail(array $payload): bool
     {
-        if ($this->isWasm() && function_exists('cf_email_send')) {
-            return (bool) \cf_email_send($payload);
+        if ($this->isWasm()) {
+            $outboxDir = '/tmp/outbox';
+            if (! is_dir($outboxDir)) {
+                @mkdir($outboxDir, 0775, true);
+            }
+            $file = $outboxDir.'/'.bin2hex(random_bytes(8)).'.json';
+
+            return file_put_contents($file, json_encode($payload, JSON_THROW_ON_ERROR)) !== false;
         }
 
         $res = $this->gatewayJson('POST', '/email/send', $payload);

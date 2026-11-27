@@ -16,9 +16,8 @@ import { fileURLToPath } from "node:url";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
 const flarumDir = path.join(rootDir, "flarum");
-const distDir = path.join(rootDir, "dist");
 const distAssetsDir = path.join(rootDir, "dist-assets");
-const zipOutputPath = path.join(distDir, "flarum-app.zip");
+const zipOutputPath = path.join(distAssetsDir, "app.zip");
 
 const STRIP_DIR_NAMES = new Set([
   ".git",
@@ -74,7 +73,7 @@ function createZipBuffer(entries) {
     const nameBuf = Buffer.from(name, "utf8");
     const uncompressedSize = data.length;
     const crc = crc32(data);
-    const compressed = zlib.deflateRawSync(data, { level: 9 });
+    const compressed = zlib.deflateRawSync(data, { level: 6 });
     const useDeflate = compressed.length < uncompressedSize;
     const payload = useDeflate ? compressed : data;
     const method = useDeflate ? 8 : 0;
@@ -167,7 +166,8 @@ function collectFiles(dir, prefix = "", out = []) {
       collectFiles(full, rel, out);
     } else if (entry.isFile()) {
       if (shouldStrip(rel, false)) continue;
-      out.push({ name: `app/${rel}`, data: fs.readFileSync(full) });
+      // `@workersphp/runtime` mounts `app.zip` root directly at `/app`
+      out.push({ name: rel, data: fs.readFileSync(full) });
     }
   }
   return out;
@@ -199,14 +199,13 @@ if (phpCheck.status === 0) {
   });
 }
 
-// 3. Build stripped ZipFS archive
-fs.mkdirSync(distDir, { recursive: true });
+// 3. Build stripped ZipFS archive directly into `dist-assets/app.zip` (served privately to worker via ASSETS)
 const files = collectFiles(flarumDir);
 const zipBuffer = createZipBuffer(files);
 fs.writeFileSync(zipOutputPath, zipBuffer);
 
 const sizeMiB = (zipBuffer.length / (1024 * 1024)).toFixed(2);
-console.log(`[build-bundle] Packed ${files.length} files into dist/flarum-app.zip (${sizeMiB} MiB)`);
+console.log(`[build-bundle] Packed ${files.length} files into dist-assets/app.zip (${sizeMiB} MiB)`);
 if (zipBuffer.length > 48 * 1024 * 1024) {
   console.warn(
     `[build-bundle] WARNING: ZipFS size (${sizeMiB} MiB) plus php-wasm binary may approach Cloudflare Workers' 64 MiB uncompressed limit.`

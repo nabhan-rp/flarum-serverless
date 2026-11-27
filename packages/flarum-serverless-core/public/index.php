@@ -28,12 +28,25 @@ if ($requestPath === '/_cf_internal/health') {
     http_response_code(200);
     header('Content-Type: application/json');
     echo json_encode(['ok' => true, 'service' => 'flarum-serverless', 'php' => PHP_VERSION]);
-    exit;
+
+    return;
 }
 
 require dirname(__DIR__).'/vendor/autoload.php';
 
 $basePath = dirname(__DIR__);
+if (! class_exists(FlarumServerless\Bridge\CloudflareBindingsClient::class, true)) {
+    spl_autoload_register(static function (string $class) use ($basePath): void {
+        $prefix = 'FlarumServerless\\';
+        if (! str_starts_with($class, $prefix)) {
+            return;
+        }
+        $file = $basePath.'/src/'.str_replace('\\', '/', substr($class, strlen($prefix))).'.php';
+        if (file_exists($file)) {
+            require $file;
+        }
+    });
+}
 $bindingsClient = new FlarumServerless\Bridge\CloudflareBindingsClient();
 
 // 2. Internal Cron Trigger endpoint for Flarum v2.0 database queue & scheduled tasks.
@@ -45,7 +58,8 @@ if ($requestPath === '/_cf_internal/cron') {
         http_response_code(403);
         header('Content-Type: application/json');
         echo json_encode(['error' => 'Forbidden']);
-        exit;
+
+        return;
     }
 
     $installer = new FlarumServerless\Setup\ServerlessInstaller($basePath, $bindingsClient);
@@ -53,7 +67,8 @@ if ($requestPath === '/_cf_internal/cron') {
         http_response_code(200);
         header('Content-Type: application/json');
         echo json_encode(['ok' => true, 'skipped' => 'not_installed']);
-        exit;
+
+        return;
     }
 
     $site = require $basePath.'/site.php';
@@ -77,13 +92,14 @@ if ($requestPath === '/_cf_internal/cron') {
     http_response_code(200);
     header('Content-Type: application/json');
     echo json_encode(['ok' => true, 'output' => trim($output->fetch())]);
-    exit;
+
+    return;
 }
 
 // 3. Codeless First-Run Setup Wizard (auto-activates when D1 database is empty).
 $setupHandler = new FlarumServerless\Setup\CodelessSetupHandler($basePath, $bindingsClient);
 if ($setupHandler->handleIfUninstalled()) {
-    exit;
+    return;
 }
 
 // 4. Standard Flarum v2.0 HTTP request handling.

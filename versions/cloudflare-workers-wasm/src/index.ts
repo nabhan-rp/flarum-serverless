@@ -1,100 +1,114 @@
 /*
  * Flarum Serverless — Version 2: Pure Cloudflare Workers (php-wasm / V8 Isolate)
- * No Docker Container required! Runs PHP 8.5 via WebAssembly (JSPI) + ZipFS + D1 + R2 + KV.
+ * Powered by `@workersphp/runtime@0.1.0` + `@workersphp/php-wasm-jspi@0.1.0` (PHP 8.5.2 WASM).
+ * No Docker Container required! Uses ZipFS, `pdo_cfd1` (D1), `cfbindings` (R2 & KV),
+ * Workers Static Assets, and Guest Edge Caching.
+ *
  * Licensed under the MIT License. Based on Flarum (https://flarum.org/).
  */
 
-import { WorkersPhpRuntime } from "@workersphp/runtime";
-import phpWasmModule from "@workersphp/php-wasm-jspi";
-import flarumAppZip from "../dist/flarum-app.zip";
+import { createPhpWorker, vanillaAdapter } from "@workersphp/runtime";
+import loader from "@workersphp/php-wasm-jspi/php8.5-web.mjs";
+import wasm from "@workersphp/php-wasm-jspi/php8.5-web.mjs.wasm";
+import { PhpBase } from "@workersphp/runtime/src/phpbase/PhpBase.mjs";
 
-let cachedRuntime: WorkersPhpRuntime | null = null;
-const INTERNAL_CRON_SECRET = crypto.randomUUID();
+interface OutboxEmail {
+  from?: string;
+  to?: string[];
+  subject?: string;
+  html?: string;
+  text?: string;
+}
 
-function getPhpRuntime(env: Env, originUrl: string): WorkersPhpRuntime {
-  if (!cachedRuntime) {
-    const phpEnv: Record<string, string> = {
-      CF_BINDINGS_MODE: "wasm",
-      CF_INTERNAL_SECRET: INTERNAL_CRON_SECRET,
-      FLARUM_URL: env.FLARUM_URL || originUrl,
-      FLARUM_DEBUG: env.FLARUM_DEBUG ?? "false",
-      FLARUM_AUTO_INSTALL: env.FLARUM_AUTO_INSTALL ?? "false",
-    };
-
-    if (env.FLARUM_TITLE) phpEnv.FLARUM_TITLE = env.FLARUM_TITLE;
-    if (env.FLARUM_ADMIN_USER) phpEnv.FLARUM_ADMIN_USER = env.FLARUM_ADMIN_USER;
-    if (env.FLARUM_ADMIN_EMAIL) phpEnv.FLARUM_ADMIN_EMAIL = env.FLARUM_ADMIN_EMAIL;
-    if (env.FLARUM_ADMIN_PASSWORD) phpEnv.FLARUM_ADMIN_PASSWORD = env.FLARUM_ADMIN_PASSWORD;
-    if (env.FLARUM_MAIL_FROM) phpEnv.FLARUM_MAIL_FROM = env.FLARUM_MAIL_FROM;
-    if (env.CF_R2_PUBLIC_URL) phpEnv.CF_R2_PUBLIC_URL = env.CF_R2_PUBLIC_URL;
-
-    cachedRuntime = new WorkersPhpRuntime({
-      wasmModule: phpWasmModule,
-      zipFs: flarumAppZip,
-      documentRoot: "/app/public",
-      bindings: {
-        DB: env.DB,
-        R2: env.R2,
-        KV: env.KV,
-      },
-      env: phpEnv,
-    });
-  }
-
-  return cachedRuntime;
+let internalCronSecret: string | null = null;
+function getInternalCronSecret(): string {
+  internalCronSecret ??= crypto.randomUUID();
+  return internalCronSecret;
 }
 
 /**
- * 1. Try precompiled Workers Static Assets (JS, CSS, FontAwesome).
- * 2. Fallback to Cloudflare R2 for runtime-uploaded avatars & custom assets.
+ * Custom Flarum adapter wrapping `vanillaAdapter` to inject Cloudflare env vars into PHP
+ * (`CF_BINDINGS_MODE=wasm`, `FLARUM_URL`, `FLARUM_AUTO_INSTALL`, etc.) cleanly on every run.
  */
-async function tryServeEdgeAsset(
-  request: Request,
-  env: Env,
-  ctx: ExecutionContext
-): Promise<Response | null> {
-  if (request.method !== "GET" && request.method !== "HEAD") return null;
+const baseAdapter = vanillaAdapter({
+  docroot: "/app/public",
+  entrypoint: "index.php",
+});
 
-  const url = new URL(request.url);
-  if (!url.pathname.startsWith("/assets/")) return null;
+const flarumWasmAdapter = {
+  ...baseAdapter,
+  name: "flarum-serverless",
+  secrets(env: Record<string, unknown>) {
+    return {
+      CF_BINDINGS_MODE: "wasm",
+      CF_INTERNAL_SECRET: getInternalCronSecret(),
+      FLARUM_DEBUG: String(env.FLARUM_DEBUG ?? "false"),
+      FLARUM_AUTO_INSTALL: String(env.FLARUM_AUTO_INSTALL ?? "false"),
+      FLARUM_URL: String(env.FLARUM_URL ?? ""),
+      FLARUM_TITLE: String(env.FLARUM_TITLE ?? ""),
+      FLARUM_ADMIN_USER: String(env.FLARUM_ADMIN_USER ?? ""),
+      FLARUM_ADMIN_EMAIL: String(env.FLARUM_ADMIN_EMAIL ?? ""),
+      FLARUM_ADMIN_PASSWORD: String(env.FLARUM_ADMIN_PASSWORD ?? ""),
+      FLARUM_MAIL_FROM: String(env.FLARUM_MAIL_FROM ?? ""),
+      CF_R2_PUBLIC_URL: String(env.CF_R2_PUBLIC_URL ?? ""),
+    };
+  },
+  requestScript(meta: Record<string, unknown>) {
+    const secrets = (meta.secrets ?? {}) as Record<string, string>;
+    const envBoot = Object.entries(secrets)
+      .filter(([, v]) => v !== "")
+      .map(([k, v]) => `putenv(${JSON.stringify(`${k}=${v}`)});`)
+      .join("\n");
 
-  // Try precompiled Workers Static Assets first (0ms edge hit, zero WASM boot).
-  if (env.STATIC_ASSETS) {
-    const staticRes = await env.STATIC_ASSETS.fetch(request);
-    if (staticRes.status !== 404) {
-      const headers = new Headers(staticRes.headers);
-      headers.set("X-Flarum-Edge", "static-asset-hit");
-      return new Response(staticRes.body, { status: staticRes.status, headers });
+    const baseScript = baseAdapter.requestScript(meta);
+    return baseScript.replace("<?php\n", `<?php\n${envBoot}\n`);
+  },
+};
+
+const phpWorker = createPhpWorker({
+  loader,
+  wasm,
+  PhpBaseClass: PhpBase,
+  adapter: flarumWasmAdapter,
+  zipAsset: "app.zip",
+  // Wire Cloudflare D1 into PHP 8.5's native `pdo_cfd1` extension (`new PDO('cfd1:DB')`)
+  phpBindings: (env) => ({
+    cfd1: {
+      DB: env.DB,
+    },
+  }),
+  // Wire Cloudflare R2 & KV into PHP 8.5's native `cf_bindings_call()` bridge
+  r2Binding: "R2",
+  kvBinding: "KV",
+  r2PublicPrefix: "/assets/",
+  ini: "memory_limit=96M\ndisplay_errors=0\n",
+  async onMail(rawEnv, messages) {
+    const env = rawEnv as unknown as Env;
+    for (const msg of messages as OutboxEmail[]) {
+      if (env.RESEND_API_KEY && msg.from && msg.to?.length) {
+        const res = await fetch("https://api.resend.com/emails", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${env.RESEND_API_KEY}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            from: msg.from,
+            to: msg.to,
+            subject: msg.subject ?? "Notification",
+            html: msg.html || undefined,
+            text: msg.text || undefined,
+          }),
+        });
+        if (!res.ok) {
+          console.error(JSON.stringify({ event: "wasm_email_failed", status: res.status }));
+        }
+      } else {
+        console.log(JSON.stringify({ event: "wasm_email_logged", from: msg.from, to: msg.to, subject: msg.subject }));
+      }
     }
-  }
-
-  // Fallback to Cloudflare R2 (user avatars, logos, dynamically compiled CSS).
-  const cache = caches.default;
-  const cached = await cache.match(request);
-  if (cached) return cached;
-
-  const key = decodeURIComponent(url.pathname.slice(1));
-  const object = await env.R2.get(key);
-  if (!object) return null;
-
-  const isVersioned = url.searchParams.has("v") || /-[a-f0-9]{8}\.(js|css)$/.test(url.pathname);
-  const headers = new Headers();
-  object.writeHttpMetadata(headers);
-  headers.set("ETag", object.httpEtag);
-  headers.set(
-    "Cache-Control",
-    isVersioned ? "public, max-age=31536000, immutable" : "public, max-age=3600, stale-while-revalidate=86400"
-  );
-  headers.set("X-Flarum-Edge", "r2-hit");
-
-  const response = new Response(request.method === "HEAD" ? null : object.body, {
-    status: 200,
-    headers,
-  });
-
-  ctx.waitUntil(cache.put(request, response.clone()));
-  return response;
-}
+  },
+});
 
 function isGuestCacheable(request: Request, url: URL): boolean {
   if (request.method !== "GET") return false;
@@ -109,15 +123,12 @@ export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
 
-    if (url.pathname.startsWith("/_cf_internal/")) {
+    // Block external calls to internal endpoints and private zip bundles.
+    if (url.pathname.startsWith("/_cf_internal/") || url.pathname.toLowerCase().endsWith(".zip")) {
       return new Response("Forbidden", { status: 403 });
     }
 
-    // 1. Precompiled Static Assets & R2 Avatars (zero PHP-WASM execution!)
-    const edgeAsset = await tryServeEdgeAsset(request, env, ctx);
-    if (edgeAsset) return edgeAsset;
-
-    // 2. Guest Edge Cache (reduces WASM CPU usage to near zero for public readers & crawlers)
+    // 1. Guest Edge Cache (reduces PHP-WASM CPU usage to near zero for public readers & crawlers)
     const guestTtl = Math.max(0, Number.parseInt(env.GUEST_CACHE_TTL_SECONDS ?? "60", 10) || 0);
     const cacheable = guestTtl > 0 && isGuestCacheable(request, url);
 
@@ -130,16 +141,8 @@ export default {
       }
     }
 
-    // 3. Execute Flarum v2.0 inside the resident PHP 8.5 WebAssembly V8 isolate.
-    const originUrl = `${url.protocol}//${url.host}`;
-    const runtime = getPhpRuntime(env, originUrl);
-    const response = await runtime.handleRequest(request, {
-      documentRoot: "/app/public",
-      entrypoint: "index.php",
-      env: {
-        FLARUM_URL: env.FLARUM_URL || originUrl,
-      },
-    });
+    // 2. Delegate to `@workersphp/runtime` (serves R2 `/assets/*`, Static Assets, or PHP 8.5 WASM)
+    const response = await phpWorker.fetch(request, env, ctx);
 
     if (
       cacheable &&
@@ -159,9 +162,9 @@ export default {
   },
 
   /**
-   * Smart Cron Trigger: queries D1 directly before spinning up PHP-WASM.
+   * Smart Cron Trigger: checks D1 `queue_jobs` directly before spinning up PHP-WASM.
    */
-  async scheduled(controller: ScheduledController, env: Env): Promise<void> {
+  async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
     let pendingJobs = 0;
     try {
       const row = await env.DB.prepare(
@@ -179,17 +182,12 @@ export default {
     }
 
     const originUrl = env.FLARUM_URL || "https://flarum.internal";
-    const runtime = getPhpRuntime(env, originUrl);
     const cronReq = new Request(`${originUrl}/_cf_internal/cron`, {
       method: "POST",
-      headers: { "X-CF-Internal-Secret": INTERNAL_CRON_SECRET },
+      headers: { "X-CF-Internal-Secret": getInternalCronSecret() },
     });
 
-    const res = await runtime.handleRequest(cronReq, {
-      documentRoot: "/app/public",
-      entrypoint: "index.php",
-    });
-
+    const res = await phpWorker.fetch(cronReq, env, ctx);
     console.log(JSON.stringify({ event: "wasm_cron_completed", status: res.status, pendingJobs }));
   },
 } satisfies ExportedHandler<Env>;
