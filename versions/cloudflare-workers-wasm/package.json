@@ -1,0 +1,25 @@
+{
+  "name": "flarum-serverless-cloudflare-workers-wasm",
+  "version": "2.0.2",
+  "private": true,
+  "description": "Flarum v2.0.2 running purely on Cloudflare Workers (PHP 8.5 WebAssembly V8 Isolate, no Docker) + D1 + R2 + KV.",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "build:bundle": "node scripts/build-bundle.mjs",
+    "build": "npm run build:bundle && tsc --noEmit",
+    "dev": "npm run build:bundle && wrangler dev",
+    "types": "wrangler types",
+    "deploy": "npm run build:bundle && wrangler d1 migrations apply DB --remote && wrangler deploy",
+    "deploy:dry-run": "npm run build:bundle && wrangler deploy --dry-run"
+  },
+  "dependencies": {
+    "@workersphp/php-wasm-jspi": "latest",
+    "@workersphp/runtime": "latest"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20261101.0",
+    "typescript": "^5.8.0",
+    "wrangler": "^4.0.0"
+  }
+}

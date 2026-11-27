@@ -1,0 +1,29 @@
+# Local Flarum archives / unpacked source bundles
+flarum-v*/
+*.tar.gz
+*.tgz
+
+# Dependencies
+**/node_modules/
+**/vendor/
+
+# Build & Wrangler local artifacts
+**/.wrangler/
+**/dist/
+**/dist-assets/assets/
+*.zip
+
+# Local secrets & databases
+.env
+.env.*
+.dev.vars
+*.sqlite
+*.sqlite-journal
+*.sqlite-wal
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.log

@@ -1,0 +1,68 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "flarum-serverless-wasm",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-27",
+  // Required for PHP 8.5 WebAssembly (JSPI + native Wasm exceptions + Node compat)
+  "compatibility_flags": ["nodejs_compat", "wasm_exceptions"],
+
+  // Precompiled Flarum JS, CSS, and FontAwesome assets served directly from Cloudflare Edge
+  "assets": {
+    "directory": "./dist-assets",
+    "binding": "STATIC_ASSETS"
+  },
+
+  // Bundle the stripped Flarum ZipFS archive as binary data inside the Worker (< 64 MiB limit)
+  "rules": [
+    {
+      "type": "Data",
+      "globs": ["**/*.zip"],
+      "fallthrough": true
+    }
+  ],
+
+  // Auto-provisioned by Cloudflare on One-Click Deploy (no manual IDs required!)
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "flarum-serverless-wasm-db",
+      "migrations_dir": "migrations"
+    }
+  ],
+
+  "r2_buckets": [
+    {
+      "binding": "R2",
+      "bucket_name": "flarum-serverless-wasm-assets"
+    }
+  ],
+
+  "kv_namespaces": [
+    {
+      "binding": "KV"
+    }
+  ],
+
+  "vars": {
+    "GUEST_CACHE_TTL_SECONDS": "60",
+    "FLARUM_DEBUG": "false",
+    "FLARUM_AUTO_INSTALL": "false"
+  },
+
+  // Smart Cron Trigger for Flarum v2.0 database queue & scheduled tasks
+  "triggers": {
+    "crons": ["*/5 * * * *"]
+  },
+
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 0.1
+    }
+  }
+}

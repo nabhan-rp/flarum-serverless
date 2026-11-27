@@ -1,0 +1,1 @@
+# Precompiled Flarum static assets (JS, CSS, FontAwesome) are emitted here during `npm run build`.
